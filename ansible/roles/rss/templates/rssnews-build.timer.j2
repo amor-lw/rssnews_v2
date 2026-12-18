@@ -1,0 +1,9 @@
+[Unit]
+Description=Build RSS feeds daily (UTC)
+ConditionPathExists=!/var/lib/traffic-guard/blocked
+[Timer]
+OnCalendar=*-*-* 06:00:00 UTC
+Persistent=true
+Unit=rssnews-build.service
+[Install]
+WantedBy=timers.target

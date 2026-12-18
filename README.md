@@ -1,5 +1,7 @@
 # RSSNews v2 热点新闻应用
 
+服务器自动部署请先阅读 [部署说明](docs/DEPLOYMENT.md)：新增 Ansible 角色由同级主机仓库统一调用，默认停用，仅绑定回环地址。下方旧手工 systemd 示例不用于新的自动部署。
+
 这个项目是旧 `/Users/user1/Code/rssnews` 的替换版本。部署、目录结构、SQLite 状态库、RSS 静态服务、后台和 systemd 模型基本沿用旧项目；核心变化是新闻入选逻辑：
 
 - 不再用个人关键词抓新闻。

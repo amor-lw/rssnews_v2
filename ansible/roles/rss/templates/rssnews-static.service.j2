@@ -1,0 +1,23 @@
+[Unit]
+Description=Loopback RSS application
+After=network-online.target traffic-guard.service
+Wants=network-online.target
+ConditionPathExists=!/var/lib/traffic-guard/blocked
+[Service]
+Type=simple
+User=rssnews
+Group=rssnews
+WorkingDirectory=/opt/rssnews
+ExecStart=/bin/bash /opt/rssnews/serve_rss.sh
+UMask=0027
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/opt/rssnews/state /opt/rssnews/dist /opt/rssnews/public
+MemoryMax=384M
+TasksMax=64
+Restart=on-failure
+RestartSec=5
+[Install]
+WantedBy=multi-user.target

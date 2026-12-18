@@ -1,0 +1,196 @@
+- name: Inspect legacy local unit overrides before adoption
+  ansible.builtin.stat:
+    path: /etc/systemd/system/{{ item }}
+    follow: false
+  loop:
+  - rssnews-static.service
+  - rssnews-build.service
+  - rssnews-build.timer
+  register: legacy_units
+- name: Refuse unmanaged local units that would override vendor definitions
+  ansible.builtin.assert:
+    that: not item.stat.exists or (item.stat.islnk | default(false) and item.stat.lnk_source == '/dev/null')
+    fail_msg: Review and move the existing regular /etc/systemd/system unit before adopting the managed role.
+  loop: '{{ legacy_units.results }}'
+  loop_control:
+    label: '{{ item.item }}'
+- name: Create low-privilege RSS identity
+  ansible.builtin.user:
+    name: rssnews
+    system: true
+    create_home: false
+    shell: /usr/sbin/nologin
+- name: Protect application root from service-user code replacement
+  ansible.builtin.file:
+    path: /opt/rssnews
+    state: directory
+    owner: root
+    group: rssnews
+    mode: '0750'
+- name: Prepare RSS directories
+  ansible.builtin.file:
+    path: '{{ item }}'
+    state: directory
+    owner: rssnews
+    group: rssnews
+    mode: '0750'
+  loop:
+  - /opt/rssnews/state
+  - /opt/rssnews/dist
+  - /opt/rssnews/public
+- name: Make existing application runtime data writable by the service identity
+  ansible.builtin.file:
+    path: '{{ item }}'
+    owner: rssnews
+    group: rssnews
+    recurse: true
+    state: directory
+  loop:
+  - /opt/rssnews/state
+  - /opt/rssnews/dist
+  - /opt/rssnews/public
+- name: Prepare vendor unit and start protection directories
+  ansible.builtin.file:
+    path: '{{ item }}'
+    state: directory
+    mode: '0755'
+  loop:
+  - /usr/local/lib/systemd/system
+  - /etc/systemd/system/rssnews-static.service.d
+  - /etc/systemd/system/rssnews-build.service.d
+  - /etc/systemd/system/rssnews-build.timer.d
+- name: Copy application files without secrets, Git metadata or runtime data
+  ansible.builtin.copy:
+    src: '{{ rss_repo_path }}/{{ item }}'
+    dest: /opt/rssnews/{{ item }}
+    owner: root
+    group: rssnews
+    mode: preserve
+  loop:
+  - app/
+  - config/
+  - build_rss.py
+  - deploy_sync.sh
+  - serve_rss.sh
+  - start.sh
+  - requirements.txt
+  - requirements-deploy.txt
+  register: rss_source
+- name: Install Python dependency into isolated virtualenv
+  ansible.builtin.pip:
+    requirements: /opt/rssnews/requirements-deploy.txt
+    virtualenv: /opt/rssnews/.venv
+    virtualenv_command: /usr/bin/python3 -m venv
+  when: not ansible_check_mode
+  register: rss_dependencies
+- name: Write private runtime settings (never execute shell supplied secrets)
+  ansible.builtin.template:
+    src: env.j2
+    dest: /opt/rssnews/.env
+    owner: root
+    group: rssnews
+    mode: '0640'
+  no_log: true
+  diff: false
+  register: rss_settings
+- name: Install isolated RSS units
+  ansible.builtin.template:
+    src: '{{ item }}.j2'
+    dest: /usr/local/lib/systemd/system/{{ item }}
+    mode: '0644'
+  loop:
+  - rssnews-static.service
+  - rssnews-build.service
+  - rssnews-build.timer
+  register: rss_units
+- name: Add traffic protection to all RSS units
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/{{ item }}.d/90-traffic-guard.conf
+    mode: '0644'
+    content: |
+      [Unit]
+      After=traffic-guard.service
+      ConditionPathExists=!/var/lib/traffic-guard/blocked
+  loop:
+  - rssnews-static.service
+  - rssnews-build.service
+  - rssnews-build.timer
+- name: Check RSS imports without fetching feeds or changing state
+  ansible.builtin.command:
+    argv:
+    - /opt/rssnews/.venv/bin/python
+    - -c
+    - import app.main, app.feedback_server
+    chdir: /opt/rssnews
+  changed_when: false
+  when: not ansible_check_mode
+- name: Stop RSS before masking
+  ansible.builtin.systemd_service:
+    name: '{{ item }}'
+    daemon_reload: true
+    state: stopped
+    enabled: false
+  loop:
+  - rssnews-build.timer
+  - rssnews-build.service
+  - rssnews-static.service
+  when:
+  - not rss_enabled
+  - not ansible_check_mode
+- name: Keep RSS masked by default
+  ansible.builtin.systemd_service:
+    name: '{{ item }}'
+    masked: true
+  loop:
+  - rssnews-build.timer
+  - rssnews-build.service
+  - rssnews-static.service
+  when:
+  - not rss_enabled
+  - not ansible_check_mode
+- name: Check quota latch before RSS activation
+  ansible.builtin.stat:
+    path: /var/lib/traffic-guard/blocked
+  register: rss_latch
+  when: rss_enabled
+- name: Require unblocked quota
+  ansible.builtin.assert:
+    that: not rss_latch.stat.exists
+  when: rss_enabled
+- name: Unmask explicitly activated RSS units
+  ansible.builtin.systemd_service:
+    name: '{{ item }}'
+    masked: false
+  loop:
+  - rssnews-build.service
+  - rssnews-build.timer
+  - rssnews-static.service
+  when:
+  - rss_enabled
+  - not ansible_check_mode
+- name: Check whether initial feed publication is complete
+  ansible.builtin.stat:
+    path: /opt/rssnews/public/rss/news.xml
+  register: rss_published
+  when: rss_enabled
+- name: Build feeds on activation or after changed code/settings
+  ansible.builtin.systemd_service:
+    name: rssnews-build.service
+    daemon_reload: true
+    state: started
+  when:
+  - rss_enabled and (rss_source.changed or rss_dependencies.changed | default(false) or rss_settings.changed or rss_units.changed)
+  - not ansible_check_mode
+- name: Start loopback RSS server and daily builds
+  ansible.builtin.systemd_service:
+    name: '{{ item }}'
+    daemon_reload: true
+    enabled: true
+    state: '{{ ''restarted'' if rss_source.changed or rss_dependencies.changed | default(false) or rss_settings.changed or
+      rss_units.changed else ''started'' }}'
+  loop:
+  - rssnews-static.service
+  - rssnews-build.timer
+  when:
+  - rss_enabled
+  - not ansible_check_mode
